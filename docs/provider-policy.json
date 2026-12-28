@@ -377,7 +377,7 @@
       ],
       "access_scope": "documented_api_with_rate_limits",
       "review_scope": "Documented search/metadata retrieval and bounded operational caching; operator quotas, content licences and deployment-specific restrictions remain conditions. No blanket storage, commercial-reuse or training licence.",
-      "source_sha256": "a25cb8a72e9b3d585aabde17e00f1bd53e8c5928da69349868e7b89ed63cad2a"
+      "source_sha256": "29b085a6ffb640ff01ebf47915e2ea51b0795dcf5765a9278739b431a9b391ea"
     },
     "stackexchange": {
       "request_url": "https://api.stackexchange.com/2.3/search/advanced",
@@ -1703,7 +1703,7 @@
       ],
       "access_scope": "local_data",
       "review_scope": "Links and titles that projects publish for discovery. No licence to the linked pages is implied.",
-      "source_sha256": "981ca2b20dd7fce4487642db622696d664fcc9a8df0aec317e728b83ca8f688e"
+      "source_sha256": "9c7f19f246d81f6b774024c23d1304477bc24ba7e80368622eabcbe61feb70f1"
     },
     "resolver": {
       "request_url": "local://resolver",
