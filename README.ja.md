@@ -23,7 +23,7 @@
 ```bash
 cargo install rustxng --locked
 rustxng setup        # standard / full を選択（AI・スクリプト向け: --profile standard|full --json）
-rustxng
+rustxng --profile standard   # または `rustxng setup` が出力した起動コマンドを実行
 ```
 
 API キーや外部索引は不要です。既定で `http://127.0.0.1:29483/` にバインドします。配布バイナリと Docker は [インストール](#インストール) を参照してください。

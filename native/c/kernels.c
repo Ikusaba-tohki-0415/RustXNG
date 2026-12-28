@@ -5,9 +5,7 @@
 
 #include "rxng_native.h"
 #if defined(__x86_64__) && defined(__linux__)
-#include <cpuid.h>
 #include <immintrin.h>
-#include <stdatomic.h>
 
 /* Horizontal sum of four accumulators in the same lane order as the Rust kernel. */
 static float reduce4(__m256 acc0, __m256 acc1, __m256 acc2, __m256 acc3) {
@@ -101,22 +99,9 @@ BASELINE int c_cpu_has_avx2_fma(void) {
     return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
 }
 
-BASELINE int c_cpu_has_shani(void) {
-    static atomic_int cached = -1;
-    int supported = atomic_load_explicit(&cached, memory_order_relaxed);
-    if (supported < 0) {
-        unsigned a, b, c, d;
-        supported = __builtin_cpu_supports("ssse3") &&
-                    __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_SHA);
-        atomic_store_explicit(&cached, supported, memory_order_relaxed);
-    }
-    return supported;
-}
-
 #else
 #define BASELINE
 int c_cpu_has_avx2_fma(void) { return 0; }
-int c_cpu_has_shani(void) { return 0; }
 #endif
 
 BASELINE void c_rrf_score_batch_f64(const uint32_t *ranks, const double *weights,

@@ -41,28 +41,6 @@ mod ffi {
             n: usize,
             out: *mut f64,
         );
-        pub(crate) fn rxng_html_to_text(
-            src: *const u8,
-            len: usize,
-            dst: *mut u8,
-            dst_cap: usize,
-        ) -> usize;
-        pub(crate) fn rxng_memmem_ci(
-            hay: *const u8,
-            hay_len: usize,
-            needle_lower: *const u8,
-            needle_len: usize,
-        ) -> isize;
-        pub(crate) fn rxng_url_hash64(data: *const u8, len: usize) -> u64;
-        pub(crate) fn rxng_sha256_pow_solve(
-            prefix: *const u8,
-            prefix_len: usize,
-            difficulty: u32,
-            start_nonce: u64,
-            max_iters: u64,
-            out_nonce: *mut u64,
-            out_hex: *mut std::ffi::c_char,
-        ) -> std::ffi::c_int;
     }
 }
 
@@ -218,76 +196,6 @@ pub fn rrf_score_batch_f64(ranks: &[u32], weights: &[f64], mults: &[f64], k: f64
             out.as_mut_ptr(),
         );
     }
-}
-
-/// Strips HTML tags, decodes entities, and collapses whitespace in one SIMD-accelerated pass.
-pub fn html_to_text(html: &str, max_bytes: usize) -> String {
-    if html.is_empty() || max_bytes == 0 {
-        return String::new();
-    }
-    let cap = html.len().min(max_bytes) + 16;
-    let mut buf = vec![0u8; cap];
-    // SAFETY: `html` and `buf` are valid for their respective lengths.
-    let n = unsafe { ffi::rxng_html_to_text(html.as_ptr(), html.len(), buf.as_mut_ptr(), cap) };
-    buf.truncate(n.min(max_bytes));
-    while !buf.is_empty() && std::str::from_utf8(&buf).is_err() {
-        buf.pop();
-    }
-    String::from_utf8(buf).unwrap_or_default()
-}
-
-/// Case-insensitive substring search via AVX2 ASM (needle must be ASCII-lowercased).
-pub fn memmem_ci(hay: &[u8], needle_lower: &[u8]) -> Option<usize> {
-    if needle_lower.is_empty() {
-        return Some(0);
-    }
-    if needle_lower.len() > hay.len() {
-        return None;
-    }
-    // SAFETY: both slices are valid for their lengths.
-    let pos = unsafe {
-        ffi::rxng_memmem_ci(
-            hay.as_ptr(),
-            hay.len(),
-            needle_lower.as_ptr(),
-            needle_lower.len(),
-        )
-    };
-    (pos >= 0).then_some(pos as usize)
-}
-
-/// Fast 64-bit canonical URL hash using x86_64 128-bit multiply mixing.
-pub fn url_hash64(data: &[u8]) -> u64 {
-    // SAFETY: `data` is valid for `data.len()` bytes.
-    unsafe { ffi::rxng_url_hash64(data.as_ptr(), data.len()) }
-}
-
-/// Solves a SHA-256 leading-hex-zero Proof-of-Work challenge using SHA-NI ASM when available.
-pub fn sha256_pow_solve(
-    prefix: &[u8],
-    difficulty: u32,
-    start_nonce: u64,
-    max_iters: u64,
-) -> Option<(u64, String)> {
-    let mut nonce = 0u64;
-    let mut hex = [0u8; 65];
-    // SAFETY: `prefix`, `nonce`, and `hex` (65 bytes) satisfy the C ABI contract.
-    let ok = unsafe {
-        ffi::rxng_sha256_pow_solve(
-            prefix.as_ptr(),
-            prefix.len(),
-            difficulty,
-            start_nonce,
-            max_iters,
-            &mut nonce,
-            hex.as_mut_ptr() as *mut std::ffi::c_char,
-        )
-    };
-    if ok != 1 {
-        return None;
-    }
-    let nul = hex.iter().position(|&b| b == 0).unwrap_or(64);
-    Some((nonce, String::from_utf8_lossy(&hex[..nul]).into_owned()))
 }
 
 #[cfg(test)]
@@ -534,33 +442,5 @@ mod tests {
                 assert!(x.to_bits() == y.to_bits() || x.is_nan() && y.is_nan());
             }
         }
-    }
-
-    #[test]
-    fn extended_asm_c11_kernels_verify_against_reference() {
-        let ranks = [1u32, 2, 5, 10, 3, 7, 12];
-        let weights = [1.0, 0.5, 0.25, 1.0, 1.0, 0.5, 0.25];
-        let mults = [2.0, 1.5, 1.0, 0.5, 1.5, 1.0, 1.2];
-        let mut out = [0.0f64; 7];
-        rrf_score_batch_f64(&ranks, &weights, &mults, 6.0, &mut out);
-        for i in 0..ranks.len() {
-            let expected = (weights[i] / (6.0 + ranks[i] as f64)) * mults[i];
-            assert!((out[i] - expected).abs() < 1e-12);
-        }
-
-        let cleaned = html_to_text(
-            "<div>Hello <b>Rust &amp; ASM</b><script>bad()</script>   世界!</div>",
-            256,
-        );
-        assert_eq!(cleaned, "Hello Rust & ASM 世界!");
-
-        assert_eq!(memmem_ci(b"Hello RustXNG World", b"rustxng"), Some(6));
-        assert_eq!(memmem_ci(b"Hello World", b"missing"), None);
-        assert_eq!(url_hash64(b"example.com/a"), url_hash64(b"example.com/a"));
-        assert_ne!(url_hash64(b"example.com/a"), url_hash64(b"example.com/b"));
-
-        let (nonce, hex) = sha256_pow_solve(b"rustxng-test-challenge", 3, 0, 200_000).unwrap();
-        assert!(hex.starts_with("000"), "hex={hex} nonce={nonce}");
-        assert_eq!(hex.len(), 64);
     }
 }

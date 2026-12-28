@@ -8,9 +8,8 @@
 extern "C" {
 #endif
 
-/* Runtime CPU feature probes (cached after first call). */
+/* Runtime CPU feature probe for AVX2+FMA dispatch. */
 int c_cpu_has_avx2_fma(void);
-int c_cpu_has_shani(void);
 
 /* Vector and RRF scoring kernels (x86_64 AVX2+FMA ASM and C11). */
 float c_dot_f32(const float *a, const float *b, size_t n);
@@ -21,6 +20,8 @@ void c_score_accum_f32(const uint32_t *ids, const float *weights, size_t n,
                        float *scores, size_t scores_len);
 void c_rrf_score_batch_f64(const uint32_t *ranks, const double *weights,
                            const double *mults, double k, size_t n, double *out);
+void rxng_rrf_score_batch_f64(const uint32_t *ranks, const double *weights,
+                              const double *mults, double k, size_t n, double *out);
 
 #if defined(__x86_64__) && defined(__linux__)
 float asm_dot_f32(const float *a, const float *b, size_t n);
@@ -29,49 +30,7 @@ void asm_dot_batch_f32(const float *store, const float *query, size_t dim,
                        size_t count, float *out);
 void asm_rrf_score_batch_f64(const uint32_t *ranks, const double *weights,
                              const double *mults, double k, size_t n, double *out);
-
-/* x86_64 AVX2+BMI2 text, HTML structural scan, and hashing ASM kernels. */
-void asm_ascii_lower(const uint8_t *src, uint8_t *dst, size_t len);
-size_t asm_collapse_ws(const uint8_t *src, size_t len, uint8_t *dst);
-size_t asm_html_scan_structural(const uint8_t *buf, size_t len, size_t pos);
-ptrdiff_t asm_memmem_ci(const uint8_t *hay, size_t hay_len,
-                        const uint8_t *needle_lower, size_t needle_len);
-uint64_t asm_url_hash64(const uint8_t *data, size_t len);
-
-/* x86_64 SHA-NI hardware SHA-256 block compression and PoW inner loop. */
-void asm_sha256_block_shani(uint32_t state[8], const uint8_t block[64]);
 #endif
-
-/* Dispatched wrappers (auto-select AVX2/SHA-NI ASM or portable C11 fallback). */
-void rxng_ascii_lower(const uint8_t *src, uint8_t *dst, size_t len);
-size_t rxng_collapse_ws(const uint8_t *src, size_t len, uint8_t *dst);
-size_t rxng_html_scan_structural(const uint8_t *buf, size_t len, size_t pos);
-ptrdiff_t rxng_memmem_ci(const uint8_t *hay, size_t hay_len,
-                         const uint8_t *needle_lower, size_t needle_len);
-uint64_t rxng_url_hash64(const uint8_t *data, size_t len);
-void rxng_rrf_score_batch_f64(const uint32_t *ranks, const double *weights,
-                              const double *mults, double k, size_t n, double *out);
-
-/* Single-pass HTML cleaning, entity decoding, URL canonicalization, date parsing. */
-size_t rxng_decode_entities(const uint8_t *src, size_t len, uint8_t *dst, size_t dst_cap);
-size_t rxng_html_to_text(const uint8_t *src, size_t len, uint8_t *dst, size_t dst_cap);
-int rxng_is_safe_url(const char *url, size_t len);
-int rxng_url_normalize(const char *raw, size_t raw_len,
-                       char *out_url, size_t url_cap, size_t *out_url_len,
-                       char *out_dedup, size_t dedup_cap, size_t *out_dedup_len,
-                       char *out_domain, size_t domain_cap, size_t *out_domain_len,
-                       uint64_t *out_hash);
-int rxng_date_normalize(const char *raw, size_t len, int64_t now_sec,
-                        char out_iso[32], size_t *out_iso_len);
-int rxng_date_take_leading(const char *snippet, size_t len, int64_t now_sec,
-                           char out_iso[16], size_t *out_rest_offset);
-int rxng_date_from_url(const char *url, size_t len, char out_iso[16]);
-
-/* Hardware-accelerated SHA-256 Proof-of-Work solver (Anubis / leading hex zeros). */
-int rxng_sha256_pow_solve(const uint8_t *prefix, size_t prefix_len,
-                          uint32_t difficulty, uint64_t start_nonce,
-                          uint64_t max_iters, uint64_t *out_nonce,
-                          char out_hex[65]);
 
 #ifdef __cplusplus
 }

@@ -2578,6 +2578,7 @@ async fn search_profiles_are_private_and_can_be_cleared() {
         .oneshot(
             Request::get(uri)
                 .header(header::COOKIE, cookie)
+                .header("sec-fetch-site", "same-origin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2617,6 +2618,7 @@ async fn search_profiles_are_private_and_can_be_cleared() {
             .oneshot(
                 Request::get(uri)
                     .header(header::COOKIE, &browser)
+                    .header("sec-fetch-site", "same-origin")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -2639,24 +2641,50 @@ async fn search_profiles_are_private_and_can_be_cleared() {
     }
     assert!(first(&get_with_cookie(&app, uri, auto).await.1));
 
-    for (uri, method, site) in [
-        ("/search?q=rust&format=json", "GET", "same-origin"),
-        ("/search?q=rust&engines=mwmbl", "GET", "same-origin"),
-        ("/search?q=rust&pageno=2", "GET", "same-origin"),
-        ("/search?q=rust", "HEAD", "same-origin"),
-        ("/search?q=rust", "GET", "cross-site"),
+    for (uri, method, site, extra_hdr) in [
+        (
+            "/search?q=rust&format=json",
+            "GET",
+            Some("same-origin"),
+            None,
+        ),
+        (
+            "/search?q=rust&engines=mwmbl",
+            "GET",
+            Some("same-origin"),
+            None,
+        ),
+        ("/search?q=rust&pageno=2", "GET", Some("same-origin"), None),
+        ("/search?q=rust", "HEAD", Some("same-origin"), None),
+        ("/search?q=rust", "GET", Some("cross-site"), None),
+        ("/search?q=rust", "GET", Some("same-site"), None),
+        ("/search?q=rust", "GET", None, None),
+        (
+            "/search?q=rust",
+            "GET",
+            Some("same-origin"),
+            Some(("x-moz", "prefetch")),
+        ),
+        (
+            "/search?q=rust",
+            "GET",
+            Some("same-origin"),
+            Some(("sec-purpose", "prefetch")),
+        ),
     ] {
+        let mut builder = Request::builder()
+            .uri(uri)
+            .method(method)
+            .header(header::COOKIE, cookie);
+        if let Some(site) = site {
+            builder = builder.header("sec-fetch-site", site);
+        }
+        if let Some((name, value)) = extra_hdr {
+            builder = builder.header(name, value);
+        }
         let response = app
             .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(uri)
-                    .method(method)
-                    .header(header::COOKIE, cookie)
-                    .header("sec-fetch-site", site)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
+            .oneshot(builder.body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
@@ -2717,6 +2745,7 @@ async fn search_profiles_are_private_and_can_be_cleared() {
         .oneshot(
             Request::get(uri)
                 .header(header::COOKIE, https_profile.split(';').next().unwrap())
+                .header("sec-fetch-site", "same-origin")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -2727,5 +2756,59 @@ async fn search_profiles_are_private_and_can_be_cleared() {
         https_history.starts_with("rank_history=")
             && https_history.contains("HttpOnly")
             && https_history.contains("Secure")
+    );
+
+    // Trusted reverse proxy terminating TLS without explicit server.base_url sets Secure.
+    let mut proxy_settings = settings_for(&base);
+    proxy_settings.server.base_url = None;
+    proxy_settings.server.limiter =
+        rustxng::settings::LimiterSettings::Config(Box::new(rustxng::settings::LimiterConfig {
+            enabled: false,
+            trusted_proxies: vec!["127.0.0.1/32".to_owned()],
+            ..Default::default()
+        }));
+    let proxy_app = self::app(proxy_settings);
+    let mut proxy_post = Request::post("/preferences")
+        .header(header::HOST, "search.proxy.test")
+        .header(header::ORIGIN, "https://search.proxy.test")
+        .header("x-forwarded-proto", "https")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("rank_tech=up&learn_topics=on"))
+        .unwrap();
+    proxy_post
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            44321,
+        ))));
+    let proxy_saved = proxy_app.clone().oneshot(proxy_post).await.unwrap();
+    assert_eq!(proxy_saved.status(), StatusCode::SEE_OTHER);
+    let proxy_profile = proxy_saved
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find(|v| v.starts_with("rank_profile="))
+        .unwrap();
+    assert!(proxy_profile.contains("HttpOnly") && proxy_profile.contains("Secure"));
+    let mut proxy_get = Request::get(uri)
+        .header(header::HOST, "search.proxy.test")
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, proxy_profile.split(';').next().unwrap())
+        .body(Body::empty())
+        .unwrap();
+    proxy_get
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            44321,
+        ))));
+    let proxy_search = proxy_app.oneshot(proxy_get).await.unwrap();
+    let proxy_history = proxy_search.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(
+        proxy_history.starts_with("rank_history=")
+            && proxy_history.contains("HttpOnly")
+            && proxy_history.contains("Secure")
     );
 }

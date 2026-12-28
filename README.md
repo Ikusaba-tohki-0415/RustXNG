@@ -23,7 +23,7 @@
 ```bash
 cargo install rustxng --locked
 rustxng setup        # asks for standard vs full (or pass --profile standard|full --json)
-rustxng
+rustxng --profile standard   # or run the serve command printed by `rustxng setup`
 ```
 
 No API keys or external index are required. Binds to `http://127.0.0.1:29483/` by default; see [Install](#install) for release binaries and Docker.

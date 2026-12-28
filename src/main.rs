@@ -47,7 +47,8 @@ const HELP: &str = "rustxng - a Rust rewrite of the SearXNG metasearch engine
 USAGE:
     rustxng [OPTIONS]
     rustxng setup [--profile standard|full] [--config FILE] [--bind ADDRESS] [--port PORT] [--yes] [--json] [--force]
-                                   Guided and AI-friendly profile setup (prompts for standard vs full)
+                                   Guided and AI-friendly profile setup (prompts for standard vs full;
+                                   exits 0 once the report is generated — inspect `ready` for readiness)
     rustxng --check-engines [--profile NAME] [--query TEXT] [--timeout SECS] [--json]
     rustxng mcp [--profile NAME] [--config FILE]
                                    Serve MCP tools on stdin/stdout
@@ -265,11 +266,19 @@ async fn run(args: Args) -> ExitCode {
         return ExitCode::from(2);
     }
     if args.setup {
-        let env_profile = match Profile::from_env() {
-            Ok(profile) => profile,
-            Err(error) => {
-                eprintln!("error: {error}");
-                return ExitCode::from(2);
+        if args.force && args.config.is_none() {
+            eprintln!("error: --force requires --config <FILE>");
+            return ExitCode::from(2);
+        }
+        let env_profile = if args.profile.is_some() {
+            None
+        } else {
+            match Profile::from_env() {
+                Ok(profile) => profile,
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    return ExitCode::from(2);
+                }
             }
         };
         let stdin = io::stdin();

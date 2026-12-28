@@ -533,13 +533,13 @@ async fn run_search(
                 && response.pageno <= 1
                 && method != Method::HEAD
                 && next != preferences.history
-                && accepts_preference_origin(&state, &headers)
+                && accepts_history_origin(&state, &headers)
                 && !headers.contains_key("sec-purpose")
                 && !headers.contains_key("purpose")
                 && !headers.contains_key("x-moz")
                 && !headers.contains_key("x-purpose")
             {
-                set_history(&mut page, next, state.base_url().starts_with("https://"));
+                set_history(&mut page, next, is_https_request(&state, &headers, peer.0));
             }
             private_page(page)
         }
@@ -1004,6 +1004,25 @@ pub async fn preferences_get(State(state): State<AppState>, headers: HeaderMap) 
     }))
 }
 
+fn expected_origin_matches(state: &AppState, headers: &HeaderMap, origin_value: &[u8]) -> bool {
+    let has_configured_base =
+        state.base_url.is_some() || state.settings().server.base_url.is_some();
+    if !has_configured_base && let Some(host) = headers.get(header::HOST) {
+        let Ok(host) = host.to_str() else {
+            return false;
+        };
+        return ["http", "https"].into_iter().any(|scheme| {
+            url::Url::parse(&format!("{scheme}://{host}")).is_ok_and(|url| {
+                origin_value.eq_ignore_ascii_case(url.origin().ascii_serialization().as_bytes())
+            })
+        });
+    }
+    url::Url::parse(&state.base_url()).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && origin_value.eq_ignore_ascii_case(url.origin().ascii_serialization().as_bytes())
+    })
+}
+
 fn accepts_preference_origin(state: &AppState, headers: &HeaderMap) -> bool {
     if headers
         .get_all("sec-fetch-site")
@@ -1019,26 +1038,83 @@ fn accepts_preference_origin(state: &AppState, headers: &HeaderMap) -> bool {
     if origins.next().is_some() {
         return false;
     }
-    let has_configured_base =
-        state.base_url.is_some() || state.settings().server.base_url.is_some();
-    if !has_configured_base && let Some(host) = headers.get(header::HOST) {
-        let Ok(host) = host.to_str() else {
+    expected_origin_matches(state, headers, origin.as_bytes())
+}
+
+/// Requires positive same-origin evidence before mutating `rank_history` on GET.
+fn accepts_history_origin(state: &AppState, headers: &HeaderMap) -> bool {
+    let sites: Vec<_> = headers.get_all("sec-fetch-site").iter().collect();
+    let has_same_origin_site = if sites.is_empty() {
+        false
+    } else if sites.iter().all(|site| {
+        site.as_bytes().eq_ignore_ascii_case(b"same-origin")
+            || site.as_bytes().eq_ignore_ascii_case(b"none")
+    }) {
+        true
+    } else {
+        // Reject cross-site, same-site, and unknown fetch metadata.
+        return false;
+    };
+
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let mut has_matching_origin = false;
+    if let Some(origin) = origins.next() {
+        if origins.next().is_some() || !expected_origin_matches(state, headers, origin.as_bytes()) {
             return false;
-        };
-        return ["http", "https"].into_iter().any(|scheme| {
-            url::Url::parse(&format!("{scheme}://{host}")).is_ok_and(|url| {
-                origin
-                    .as_bytes()
-                    .eq_ignore_ascii_case(url.origin().ascii_serialization().as_bytes())
-            })
-        });
+        }
+        has_matching_origin = true;
     }
-    url::Url::parse(&state.base_url()).is_ok_and(|url| {
-        matches!(url.scheme(), "http" | "https")
-            && origin
-                .as_bytes()
-                .eq_ignore_ascii_case(url.origin().ascii_serialization().as_bytes())
-    })
+
+    let has_matching_referer = match headers.get(header::REFERER).and_then(|v| v.to_str().ok()) {
+        Some(referer) => url::Url::parse(referer).is_ok_and(|url| {
+            matches!(url.scheme(), "http" | "https")
+                && expected_origin_matches(
+                    state,
+                    headers,
+                    url.origin().ascii_serialization().as_bytes(),
+                )
+        }),
+        None => false,
+    };
+    if headers.contains_key(header::REFERER) && !has_matching_referer {
+        return false;
+    }
+
+    has_same_origin_site || has_matching_origin || has_matching_referer
+}
+
+fn is_https_request(state: &AppState, headers: &HeaderMap, peer: Option<std::net::IpAddr>) -> bool {
+    if state.base_url().starts_with("https://") {
+        return true;
+    }
+    if !peer.is_some_and(|ip| state.limiter.is_trusted_proxy(ip)) {
+        return false;
+    }
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    {
+        if proto
+            .split(',')
+            .next()
+            .is_some_and(|first| first.trim().eq_ignore_ascii_case("https"))
+        {
+            return true;
+        }
+    }
+    headers
+        .get("forwarded")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|fwd| {
+            fwd.split(',').next().is_some_and(|entry| {
+                entry.split(';').any(|param| {
+                    param.trim().split_once('=').is_some_and(|(k, v)| {
+                        k.trim().eq_ignore_ascii_case("proto")
+                            && v.trim().trim_matches('"').eq_ignore_ascii_case("https")
+                    })
+                })
+            })
+        })
 }
 
 fn private_page(mut page: Response) -> Response {
@@ -1090,6 +1166,7 @@ fn preference_redirect(preferences: &Preferences, clear_history: bool, secure: b
 /// `POST /preferences`.
 pub async fn preferences_post(
     State(state): State<AppState>,
+    peer: ClientAddr,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -1110,7 +1187,7 @@ pub async fn preferences_post(
             .collect()
     };
 
-    let secure = state.base_url().starts_with("https://");
+    let secure = is_https_request(&state, &headers, peer.0);
     if value("action").as_deref() == Some("reset") {
         let defaults = Preferences::from_settings(settings);
         return preference_redirect(&defaults, true, secure);

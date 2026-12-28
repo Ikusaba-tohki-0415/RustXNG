@@ -79,7 +79,7 @@ with a current stable Rust toolchain. Report missing build prerequisites rather 
 
 ## 3. Choose a profile and start a local service
 
-Ask the user whether to use `standard` (default: keyless sources, no API keys required) or `full` (`standard` plus policy-reviewed optional BYOK API providers, skipped until keys are set; provider terms apply). Then run the AI-friendly setup helper to validate readiness and emit the exact commands and MCP configuration as JSON:
+Ask the user whether to use `standard` (default: keyless sources, no API keys required) or `full` (`standard` plus policy-reviewed optional BYOK API providers, skipped until keys are set; provider terms apply). When the binary supports `setup` (check `rustxng --help`), run the AI-friendly setup helper to validate readiness and emit the exact commands and MCP configuration as JSON; on older binaries, use `rustxng --check-config --profile <standard|full>` instead:
 
 ```bash
 rustxng setup --profile standard --json
@@ -88,10 +88,10 @@ rustxng setup --profile standard --json
 ```
 
 Only start a process if step 1 found no working RustXNG service.
-Bind to loopback and choose a free port. For the default port:
+Bind to loopback, pass the selected `--profile` (or run the `commands.serve` command printed by `rustxng setup`), and choose a free port. For the default port:
 
 ```bash
-SEARXNG_PORT=29483 rustxng --bind 127.0.0.1 --port 29483
+SEARXNG_PORT=29483 rustxng --profile standard --bind 127.0.0.1 --port 29483
 ```
 
 The command runs in the foreground. If your execution environment requires a background process,
@@ -109,7 +109,7 @@ For example, in PowerShell (using a verified absolute binary path):
 ```powershell
 $env:RUSTXNG_IDLE_TIMEOUT = '300'
 $env:SEARXNG_PORT = '29483'
-$rustxngProcess = Start-Process -FilePath "$HOME\tools\rustxng.exe" -ArgumentList '--bind','127.0.0.1','--port','29483' -PassThru
+$rustxngProcess = Start-Process -FilePath "$HOME\tools\rustxng.exe" -ArgumentList '--profile','standard','--bind','127.0.0.1','--port','29483' -PassThru
 $rustxngProcess.Id
 ```
 
