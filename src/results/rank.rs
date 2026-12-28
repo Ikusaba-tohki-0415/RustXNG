@@ -5,6 +5,7 @@
 //! no I/O, configuration lookup or container state. The caller supplies one
 //! reference time for the entire batch.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use super::{RankingOptions, SearchResult, content_host, domain_matches, host_of};
@@ -548,6 +549,15 @@ impl PreparedText {
         }
     }
 
+    fn proximity(&self, terms: &[String], signals: &RankingSignals) -> (f64, f64) {
+        if !signals.analyzed || terms.len() < 2 {
+            return (0.0, 0.0);
+        }
+        let title = proximity(self.title(), terms, signals);
+        let body = proximity(&self.body, terms, signals);
+        (title.max(body), 0.7 * title + 0.3 * body)
+    }
+
     fn title(&self) -> &str {
         &self.heading[self.url_len + 1..]
     }
@@ -558,7 +568,7 @@ fn relevance(url: &str, title: &str, content: &str, terms: &[String]) -> f64 {
         return 0.0;
     }
     let text = PreparedText::new(url, title, content);
-    prepared_relevance(url, &text, terms, false, &RankingSignals::default())
+    prepared_relevance(url, &text, terms, false, &RankingSignals::default(), 0.0)
 }
 
 fn prepared_relevance(
@@ -567,6 +577,7 @@ fn prepared_relevance(
     terms: &[String],
     official_site: bool,
     signals: &RankingSignals,
+    tightness: f64,
 ) -> f64 {
     if terms.is_empty() {
         return 0.0;
@@ -640,7 +651,6 @@ fn prepared_relevance(
     // matches apart. Unanalyzed ranking keeps the weights of its replay.
     let (body_weight, depth_weight, focus_bonus) = if signals.analyzed && terms.len() > 1 {
         let title = text.title();
-        let tightness = proximity(title, terms, signals).max(proximity(body, terms, signals));
         let precision = title_precision(title, terms);
         (0.25, 0.2, 0.1 * tightness + 0.1 * precision)
     } else {
@@ -727,6 +737,8 @@ fn is_unmatched_mdn_result(result: &SearchResult, text: &PreparedText, terms: &[
 /// for pages published near today's date.
 #[derive(Default)]
 pub(super) struct RankingSignals<'a> {
+    query: &'a str,
+    authority: OnceCell<AuthorityQuery>,
     recent: bool,
     introductory: bool,
     focus: Vec<&'a str>,
@@ -739,11 +751,12 @@ pub(super) struct RankingSignals<'a> {
 }
 
 impl<'a> RankingSignals<'a> {
-    pub(super) fn new(text: &str, understanding: Option<&'a QueryUnderstanding>) -> Self {
+    pub(super) fn new(text: &'a str, understanding: Option<&'a QueryUnderstanding>) -> Self {
         let lower = text.to_lowercase();
         let introductory = introductory_query(&lower);
         let Some(query) = understanding else {
             return Self {
+                query: text,
                 introductory,
                 ..Self::default()
             };
@@ -753,6 +766,8 @@ impl<'a> RankingSignals<'a> {
         focus.sort_unstable();
         focus.dedup();
         Self {
+            query: text,
+            authority: OnceCell::new(),
             recent: query.freshness == Freshness::Recent,
             introductory,
             focus,
@@ -807,7 +822,7 @@ impl<'a> RankingSignals<'a> {
 }
 
 /// Title and snippet coverage plus at most 0.2 for focus terms and 0.15 each
-/// for equivalent concepts, balanced coverage of subquestions and proximity.
+/// for equivalent concepts and balanced coverage of subquestions.
 fn text_match(title: &str, snippet: &str, terms: &[String], signals: &RankingSignals) -> f64 {
     let coverage = |term: &str| {
         let heading = if matches_term(title, term) || matches_joined_pair(title, term, terms) {
@@ -862,12 +877,7 @@ fn text_match(title: &str, snippet: &str, terms: &[String], signals: &RankingSig
         .map(|terms| terms.iter().map(|term| evidence(term)).sum::<f64>() / terms.len() as f64)
         .reduce(f64::min)
         .unwrap_or_default();
-    let phrase = if signals.analyzed {
-        0.7 * proximity(title, terms, signals) + 0.3 * proximity(snippet, terms, signals)
-    } else {
-        0.0
-    };
-    base + 0.2 * bonus + 0.15 * expansion + 0.15 * balance + 0.15 * phrase
+    base + 0.2 * bonus + 0.15 * expansion + 0.15 * balance
 }
 
 /// Agreement of independent sources, in 0.0 ..= 1.0.
@@ -1003,11 +1013,11 @@ pub(super) fn score_candidate(
     result: &SearchResult,
     position: f64,
     terms: &[String],
-    query: &str,
     options: &RankingOptions,
     signals: &RankingSignals,
     now: DateTime<Utc>,
 ) -> (f64, ScoreBreakdown, bool) {
+    let query = signals.query;
     let bounded = |weight: f64| {
         if (0.0..=1000.0).contains(&weight) {
             weight
@@ -1021,9 +1031,12 @@ pub(super) fn score_candidate(
     let authority_weight = bounded(options.authority);
     let text = (!terms.is_empty() || text_weight > 0.0)
         .then(|| PreparedText::new(&result.url, &result.title, &result.content));
+    let (tightness, phrase) = text
+        .as_ref()
+        .map_or((0.0, 0.0), |text| text.proximity(terms, signals));
     let rel = text.as_ref().map_or(0.0, |text| {
         let official = result.engines.iter().any(|e| e == "official site");
-        prepared_relevance(&result.url, text, terms, official, signals)
+        prepared_relevance(&result.url, text, terms, official, signals, tightness)
     });
     // Scale existing coverage so a guide with no matches earns nothing.
     let guide_factor = if signals.introductory && text.as_ref().is_some_and(guide_page) {
@@ -1051,31 +1064,33 @@ pub(super) fn score_candidate(
     if text_weight > 0.0
         && let Some(text) = &text
     {
-        score.text_match = text_weight * text_match(text.title(), &text.body, terms, signals);
+        score.text_match =
+            text_weight * (text_match(text.title(), &text.body, terms, signals) + 0.15 * phrase);
         let recency_weight = if signals.recent { 1.0 } else { 0.5 };
         score.freshness =
             recency_weight * score.text_match * freshness(result.published_date.as_deref(), now);
         score.spam_penalty = text_weight * spam_penalty(text.title(), &text.body, &result.url);
     }
     if authority_weight > 0.0 {
+        let authority = signals.authority.get_or_init(|| AuthorityQuery::new(query));
         let mut raw = if let Some(intent) = &signals.page_intent {
-            intent.adjust_authority(result, authority(query, &result.url))
+            intent.adjust_authority(result, authority.score(&result.url, canonical_matches))
         } else {
             // Unanalyzed ranking preserves the original host set for offline replay.
-            authority_with(query, &result.url, |host, domain| {
+            authority.score(&result.url, |host, domain| {
                 domain != "postgresql.jp" && exact_site_matches(host, domain)
             })
         };
         // Apply the page-type demotion before the resolver floor: a resolver
         // URL is the page the query named, so it keeps the full canonical lift.
         raw += glossary_stub_penalty(query, &result.url);
-        if let Some(floor) = official_authority_floor(query, result, rel) {
+        if let Some(floor) = official_authority_floor(authority, result, rel) {
             raw = raw.max(floor);
         }
         raw += mdn_off_topic_penalty(query, &result.url)
             + tag_archive_penalty(query, &result.url)
             + generic_wikipedia_penalty(query, &result.url, &result.title)
-            + live_utility_authority_adjustment(query, &result.url);
+            + live_utility_authority_adjustment(&authority.lower, &result.url);
         if result.engines.iter().any(|engine| engine == "resolver") {
             raw = raw.max(1.0);
         }
@@ -1873,25 +1888,30 @@ fn official_intent(lower: &str) -> bool {
 
 /// Raw authority floor for official-site and public-agency hits on
 /// official, pricing or facility queries.
-fn official_authority_floor(query: &str, result: &SearchResult, rel: f64) -> Option<f64> {
-    let lower = query.to_lowercase();
-    if !official_intent(&lower) {
+fn official_authority_floor(
+    query: &AuthorityQuery,
+    result: &SearchResult,
+    rel: f64,
+) -> Option<f64> {
+    if !query.official {
         return None;
     }
     let official = result
         .engines
         .iter()
         .any(|engine| engine == "official site");
-    // Hosts the query names via AUTHORITIES keep the plain relevance guard.
-    let named = canonical_host_for_query(query).is_some() && authority(query, &result.url) >= 1.0;
-    let min_rel = if named { 0.0 } else { 0.25 };
-    let public = rel > min_rel
+    let public = rel > 0.0
         && host_of(&result.url).is_some_and(|host| {
             [".go.jp", ".gov", ".lg.jp"]
                 .iter()
                 .any(|suffix| host.ends_with(suffix))
         });
-    (official || public).then_some(0.95)
+    // Replay uses stricter host matching for scores, but not for this floor.
+    (official
+        || (public
+            && (rel > 0.25
+                || (query.named.is_some() && query.score(&result.url, canonical_matches) >= 1.0))))
+        .then_some(0.95)
 }
 
 const GENERIC_SUBJECT_FILLER: &[&str] = &[
@@ -1965,17 +1985,19 @@ fn generic_wikipedia_penalty(query: &str, url: &str, title: &str) -> f64 {
 /// Adjusts authority on Japanese live-utility queries (weather forecasts and
 /// stock quotes) so primary Japanese forecast/finance portals beat unrelated
 /// overseas sites and encyclopedia pages.
-fn live_utility_authority_adjustment(query: &str, url: &str) -> f64 {
-    let Some(host) = host_of(url) else {
-        return 0.0;
-    };
-    let lower = query.to_lowercase();
-    if lower.contains("wikipedia")
-        || ascii_words(&lower).any(|word| word == "wiki")
+fn live_utility_authority_adjustment(lower: &str, url: &str) -> f64 {
+    if !["天気", "気温", "株価"]
+        .iter()
+        .any(|term| lower.contains(term))
+        || lower.contains("wikipedia")
+        || ascii_words(lower).any(|word| word == "wiki")
         || ["とは", "意味", "仕組み"].iter().any(|w| lower.contains(w))
     {
         return 0.0;
     }
+    let Some(host) = host_of(url) else {
+        return 0.0;
+    };
     const JA_WEATHER_DOMAINS: &[&str] = &[
         "jma.go.jp",
         "tenki.jp",
@@ -2341,52 +2363,64 @@ fn canonical_host_score(lower: &str, domain: &str, pricing: bool) -> (usize, usi
     (matching, pricing_pref, depth_pref)
 }
 
-/// How authoritative a result is for this query, in 0.0 ..= 1.0.
-///
-/// A named site's canonical hosts score 1.0, its mirror copies score 0.0 and
-/// everything else sits in the middle. This is what separates "the official
-/// page" from "a tutorial that quotes it".
-pub(crate) fn authority(query: &str, url: &str) -> f64 {
-    authority_with(query, url, canonical_matches)
+struct AuthorityQuery {
+    lower: String,
+    named: Option<(&'static Authority, &'static str)>,
+    libraries: Vec<&'static str>,
+    pricing: bool,
+    official: bool,
 }
 
-fn authority_with(query: &str, url: &str, matches: impl Fn(&str, &str) -> bool) -> f64 {
-    let lower = query.to_lowercase();
-    let host = match host_of(url) {
-        Some(host) => host,
-        None => return 0.5,
-    };
-    let is_mirror = || MIRRORS.iter().any(|domain| domain_matches(&host, domain));
-    let Some((authority, preferred)) = named_canonical(&lower) else {
-        return if is_mirror() { 0.2 } else { 0.5 };
-    };
-    if matches(&host, preferred) {
-        return 1.0;
+impl AuthorityQuery {
+    fn new(query: &str) -> Self {
+        let lower = query.to_lowercase();
+        let named = named_canonical(&lower);
+        let libraries =
+            named.map_or_else(Vec::new, |(site, _)| specific_library_hosts(&lower, site));
+        Self {
+            named,
+            libraries,
+            pricing: is_pricing_query(&lower),
+            official: official_intent(&lower),
+            lower,
+        }
     }
-    let pricing = is_pricing_query(&lower);
-    if let Some(score) = authority
-        .canonical
-        .iter()
-        .filter(|domain| matches(&host, domain))
-        .map(|domain| canonical_host_score(&lower, domain, pricing))
-        .max()
-    {
-        return if score == canonical_host_score(&lower, preferred, pricing) {
-            1.0
-        } else {
-            0.85
+
+    fn score(&self, url: &str, matches: impl Fn(&str, &str) -> bool) -> f64 {
+        let host = match host_of(url) {
+            Some(host) => host,
+            None => return 0.5,
         };
+        let is_mirror = || MIRRORS.iter().any(|domain| domain_matches(&host, domain));
+        let Some((authority, preferred)) = self.named else {
+            return if is_mirror() { 0.2 } else { 0.5 };
+        };
+        if matches(&host, preferred) {
+            return 1.0;
+        }
+        let lower = self.lower.as_str();
+        let pricing = self.pricing;
+        if let Some(score) = authority
+            .canonical
+            .iter()
+            .filter(|domain| matches(&host, domain))
+            .map(|domain| canonical_host_score(lower, domain, pricing))
+            .max()
+        {
+            return if score == canonical_host_score(lower, preferred, pricing) {
+                1.0
+            } else {
+                0.85
+            };
+        }
+        if self.libraries.iter().any(|domain| matches(&host, domain)) {
+            return 1.0;
+        }
+        if host == "developer.mozilla.org" && non_web_topic(lower) {
+            return 0.395;
+        }
+        if is_mirror() { 0.0 } else { 0.4 }
     }
-    if specific_library_hosts(&lower, authority)
-        .iter()
-        .any(|domain| matches(&host, domain))
-    {
-        return 1.0;
-    }
-    if host == "developer.mozilla.org" && non_web_topic(&lower) {
-        return 0.395;
-    }
-    if is_mirror() { 0.0 } else { 0.4 }
 }
 
 fn non_web_topic(lower: &str) -> bool {
@@ -2475,6 +2509,10 @@ mod tests {
     use super::super::ResultContainer;
     use crate::engine::EngineItem;
 
+    fn authority(query: &str, url: &str) -> f64 {
+        AuthorityQuery::new(query).score(url, canonical_matches)
+    }
+
     fn authority_total(query: &str, url: &str, title: &str, engines: &[&str]) -> f64 {
         let result = SearchResult {
             url: url.into(),
@@ -2492,7 +2530,6 @@ mod tests {
             &result,
             0.0,
             &query_terms(query),
-            query,
             &options,
             &RankingSignals::new(query, None),
             Utc::now(),
@@ -2688,7 +2725,6 @@ mod tests {
                 &result,
                 1.0,
                 &query_terms(query),
-                query,
                 &options,
                 &RankingSignals::new(query, None),
                 Utc::now(),
@@ -2781,9 +2817,8 @@ mod tests {
                 &hit,
                 1.0,
                 &query_terms(query),
-                query,
                 &options,
-                &RankingSignals::default(),
+                &RankingSignals::new(query, None),
                 now,
             )
             .1
@@ -2805,7 +2840,7 @@ mod tests {
         let score = |title: &str, signals: &RankingSignals| {
             let mut hit = SearchResult::new("https://a.test", title);
             hit.published_date = Some("2026-05-01".into());
-            score_candidate(&hit, 1.0, &query_terms(text), text, &options, signals, now).1
+            score_candidate(&hit, 1.0, &query_terms(text), &options, signals, now).1
         };
         let exact = score("rust release", &signals);
         let split = score("release of rust", &signals);
@@ -3147,6 +3182,43 @@ mod tests {
     }
 
     #[test]
+    fn authority_is_lazy_and_preserves_replay_host_rules() {
+        let query = "PostgreSQL 公式";
+        let analysis = QueryUnderstanding::analyze(query);
+        let terms = query_terms(query);
+        let now = Utc::now();
+        for (understanding, expected) in [(None, 0.4), (Some(&analysis), 1.0)] {
+            let signals = RankingSignals::new(query, understanding);
+            let score = |url, authority| {
+                let result = SearchResult::new(url, "PostgreSQL");
+                let options = RankingOptions {
+                    authority,
+                    ..Default::default()
+                };
+                score_candidate(&result, 1.0, &terms, &options, &signals, now)
+                    .1
+                    .authority
+            };
+            assert_eq!(score("https://postgresql.jp/", 0.0), 0.0);
+            assert!(signals.authority.get().is_none());
+            assert_eq!(score("https://postgresql.jp/", 1.0), expected - 0.5);
+            assert_eq!(score("https://example.org/", 1.0), 0.4 - 0.5);
+            assert_eq!(score("https://postgresql.org/", 1.0), 0.5);
+        }
+    }
+
+    #[test]
+    fn public_authority_floor_requires_relevance_unless_official() {
+        let query = AuthorityQuery::new("気象庁の公式サイト");
+        let floor = |host, rel| official_authority_floor(&query, &SearchResult::new(host, ""), rel);
+        assert_eq!(floor("https://jma.go.jp/", 0.0), None);
+        assert_eq!(floor("https://jma.go.jp/", 0.25), Some(0.95));
+        assert_eq!(floor("https://example.gov/", 0.25), None);
+        assert_eq!(floor("https://example.gov/", 0.26), Some(0.95));
+        assert_eq!(floor("https://example.org/", 1.0), None);
+    }
+
+    #[test]
     fn localized_docs_share_authority_only_across_known_locales() {
         assert_eq!(authority("react hooks", "https://ko.react.dev/learn"), 1.0);
         assert_eq!(
@@ -3305,9 +3377,8 @@ mod tests {
                 &result,
                 f64::INFINITY,
                 &query_terms("rust"),
-                "rust",
                 &options,
-                &RankingSignals::default(),
+                &RankingSignals::new("rust", None),
                 Utc::now(),
             );
             assert_eq!(breakdown.total(), 0.0);
@@ -3461,7 +3532,6 @@ mod tests {
             &SearchResult::new(url, title),
             1.0,
             &query_terms(query),
-            query,
             &RankingOptions {
                 authority: 8.0,
                 relevance: 4.0,
@@ -3582,9 +3652,8 @@ mod tests {
                 &result,
                 1.0,
                 &query_terms(query),
-                query,
                 &options,
-                &RankingSignals::default(),
+                &RankingSignals::new(query, None),
                 Utc::now(),
             )
             .1
@@ -3775,7 +3844,7 @@ mod tests {
             };
             let signals = RankingSignals::new(query, None);
             let terms = query_terms(query);
-            score_candidate(&hit, 1.0, &terms, query, &options, &signals, Utc::now()).1
+            score_candidate(&hit, 1.0, &terms, &options, &signals, Utc::now()).1
         };
         let official = score(
             "https://www.jaxa.jp/",
@@ -3866,7 +3935,6 @@ mod tests {
                 &result,
                 1.0,
                 &query_terms(query),
-                query,
                 &options,
                 &RankingSignals::new(query, None),
                 Utc::now(),
@@ -3945,7 +4013,6 @@ mod tests {
                 &result,
                 1.0,
                 &query_terms(query),
-                query,
                 &options,
                 &RankingSignals::new(query, None),
                 Utc::now(),
@@ -4314,7 +4381,7 @@ mod tests {
         assert_eq!(wikipedia_language_penalty("沈没船 引揚", ja), 0.0);
     }
 
-    fn analyzed<'a>(query: &str, analysis: &'a QueryUnderstanding) -> RankingSignals<'a> {
+    fn analyzed<'a>(query: &'a str, analysis: &'a QueryUnderstanding) -> RankingSignals<'a> {
         RankingSignals::new(query, Some(analysis))
     }
 
@@ -4339,7 +4406,14 @@ mod tests {
         );
         let score = |title: &str| {
             let text = PreparedText::new("https://b.test/p", title, "");
-            prepared_relevance("https://b.test/p", &text, &terms, false, &signals)
+            prepared_relevance(
+                "https://b.test/p",
+                &text,
+                &terms,
+                false,
+                &signals,
+                text.proximity(&terms, &signals).0,
+            )
         };
         assert!(score("tokio guide") > score("rust guide"));
 
@@ -4384,7 +4458,14 @@ mod tests {
         let signals = analyzed(query, &analysis);
         let score = |title: &str| {
             let text = PreparedText::new("https://a.test/p", title, "");
-            prepared_relevance("https://a.test/p", &text, &terms, false, &signals)
+            prepared_relevance(
+                "https://a.test/p",
+                &text,
+                &terms,
+                false,
+                &signals,
+                text.proximity(&terms, &signals).0,
+            )
         };
         assert!(score("Alan Turing") > score("Alan Turing Memorial Garden"));
         assert_eq!(title_precision("alan turing", &terms), 1.0);

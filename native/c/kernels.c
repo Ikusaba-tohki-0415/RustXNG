@@ -3,9 +3,11 @@
  * products multiply and add in separate statements so the compiler cannot
  * contract them into a fused multiply-add. */
 
+#include "rxng_native.h"
+#if defined(__x86_64__) && defined(__linux__)
+#include <cpuid.h>
 #include <immintrin.h>
-#include <stddef.h>
-#include <stdint.h>
+#include <stdatomic.h>
 
 /* Horizontal sum of four accumulators in the same lane order as the Rust kernel. */
 static float reduce4(__m256 acc0, __m256 acc1, __m256 acc2, __m256 acc3) {
@@ -89,4 +91,48 @@ void c_score_accum_f32(const uint32_t *ids, const float *weights, size_t n,
             scores[id] += weights[i];
         }
     }
+}
+
+/* The existing vector kernels require -mavx2 -mfma for this translation unit. */
+#define BASELINE __attribute__((target("no-sse3,no-avx,no-avx2,no-fma")))
+
+BASELINE int c_cpu_has_avx2_fma(void) {
+    /* The compiler runtime caches the CPU and OS vector state checks. */
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+}
+
+BASELINE int c_cpu_has_shani(void) {
+    static atomic_int cached = -1;
+    int supported = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (supported < 0) {
+        unsigned a, b, c, d;
+        supported = __builtin_cpu_supports("ssse3") &&
+                    __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & bit_SHA);
+        atomic_store_explicit(&cached, supported, memory_order_relaxed);
+    }
+    return supported;
+}
+
+#else
+#define BASELINE
+int c_cpu_has_avx2_fma(void) { return 0; }
+int c_cpu_has_shani(void) { return 0; }
+#endif
+
+BASELINE void c_rrf_score_batch_f64(const uint32_t *ranks, const double *weights,
+                                    const double *mults, double k, size_t n, double *out) {
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = (weights[i] / (k + (double)ranks[i])) * mults[i];
+    }
+}
+
+BASELINE void rxng_rrf_score_batch_f64(const uint32_t *ranks, const double *weights,
+                                       const double *mults, double k, size_t n, double *out) {
+#if defined(__x86_64__) && defined(__linux__)
+    if (c_cpu_has_avx2_fma()) {
+        asm_rrf_score_batch_f64(ranks, weights, mults, k, n, out);
+        return;
+    }
+#endif
+    c_rrf_score_batch_f64(ranks, weights, mults, k, n, out);
 }

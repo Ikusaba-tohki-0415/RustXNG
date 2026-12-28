@@ -661,7 +661,6 @@ impl ResultContainer {
                 result,
                 rank::fused_position(&votes),
                 query_terms,
-                query_text,
                 options,
                 &signals,
                 now,
