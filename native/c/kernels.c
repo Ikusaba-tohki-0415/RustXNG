@@ -91,8 +91,8 @@ void c_score_accum_f32(const uint32_t *ids, const float *weights, size_t n,
     }
 }
 
-/* The existing vector kernels require -mavx2 -mfma for this translation unit. */
-#define BASELINE __attribute__((target("no-sse3,no-avx,no-avx2,no-fma")))
+/* Prevent inlining baseline helpers into AVX2 callers across compilers/LTO. */
+#define BASELINE __attribute__((noinline, target("no-sse3,no-avx,no-avx2,no-fma")))
 
 BASELINE int c_cpu_has_avx2_fma(void) {
     /* The compiler runtime caches the CPU and OS vector state checks. */

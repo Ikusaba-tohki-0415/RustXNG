@@ -2658,6 +2658,7 @@ async fn search_profiles_are_private_and_can_be_cleared() {
         ("/search?q=rust", "HEAD", Some("same-origin"), None),
         ("/search?q=rust", "GET", Some("cross-site"), None),
         ("/search?q=rust", "GET", Some("same-site"), None),
+        ("/search?q=rust", "GET", Some("none"), None),
         ("/search?q=rust", "GET", None, None),
         (
             "/search?q=rust",
@@ -2793,7 +2794,7 @@ async fn search_profiles_are_private_and_can_be_cleared() {
     assert!(proxy_profile.contains("HttpOnly") && proxy_profile.contains("Secure"));
     let mut proxy_get = Request::get(uri)
         .header(header::HOST, "search.proxy.test")
-        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-proto", "http, https")
         .header("sec-fetch-site", "same-origin")
         .header(header::COOKIE, proxy_profile.split(';').next().unwrap())
         .body(Body::empty())
@@ -2804,11 +2805,54 @@ async fn search_profiles_are_private_and_can_be_cleared() {
             [127, 0, 0, 1],
             44321,
         ))));
-    let proxy_search = proxy_app.oneshot(proxy_get).await.unwrap();
+    let proxy_search = proxy_app.clone().oneshot(proxy_get).await.unwrap();
     let proxy_history = proxy_search.headers()[header::SET_COOKIE].to_str().unwrap();
     assert!(
         proxy_history.starts_with("rank_history=")
             && proxy_history.contains("HttpOnly")
             && proxy_history.contains("Secure")
+    );
+
+    // Trusted proxy using RFC 7239 Forwarded header (rightmost hop wins).
+    let mut fwd_get = Request::get(uri)
+        .header(header::HOST, "search.proxy.test")
+        .header(
+            "forwarded",
+            "for=1.2.3.4;proto=http, for=10.0.0.1;proto=https",
+        )
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, proxy_profile.split(';').next().unwrap())
+        .body(Body::empty())
+        .unwrap();
+    fwd_get
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            44322,
+        ))));
+    let fwd_search = proxy_app.clone().oneshot(fwd_get).await.unwrap();
+    let fwd_history = fwd_search.headers()[header::SET_COOKIE].to_str().unwrap();
+    assert!(fwd_history.contains("Secure"));
+
+    // Untrusted peer sending X-Forwarded-Proto: https must NOT mark cookies Secure.
+    let mut untrusted_get = Request::get(uri)
+        .header(header::HOST, "search.proxy.test")
+        .header("x-forwarded-proto", "https")
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, proxy_profile.split(';').next().unwrap())
+        .body(Body::empty())
+        .unwrap();
+    untrusted_get
+        .extensions_mut()
+        .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [203, 0, 113, 9],
+            44323,
+        ))));
+    let untrusted_search = proxy_app.oneshot(untrusted_get).await.unwrap();
+    let untrusted_history = untrusted_search.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap();
+    assert!(
+        untrusted_history.starts_with("rank_history=") && !untrusted_history.contains("Secure")
     );
 }

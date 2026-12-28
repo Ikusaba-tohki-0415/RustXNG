@@ -2550,7 +2550,10 @@ fn page_language_with_host(url: &str, cached_host: Option<&str>) -> Option<&'sta
             None => (before_q, ""),
         };
         if !authority.is_empty()
-            && !authority.contains(['@', '%', '[', ']'])
+            && authority
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+            && !path.contains('%')
             && !path.contains("/.")
             && !path.ends_with('.')
         {

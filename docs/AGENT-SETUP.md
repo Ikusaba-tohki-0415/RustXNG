@@ -82,9 +82,9 @@ with a current stable Rust toolchain. Report missing build prerequisites rather 
 Ask the user whether to use `standard` (default: keyless sources, no API keys required) or `full` (`standard` plus policy-reviewed optional BYOK API providers, skipped until keys are set; provider terms apply). When the binary supports `setup` (check `rustxng --help`), run the AI-friendly setup helper to validate readiness and emit the exact commands and MCP configuration as JSON; on older binaries, use `rustxng --check-config --profile <standard|full>` instead:
 
 ```bash
-rustxng setup --profile standard --json
-# or: rustxng setup --profile full --json
-# interactive humans can run: rustxng setup
+rustxng setup --profile standard --bind 127.0.0.1 --port 29483 --json
+# or: rustxng setup --profile full --bind 127.0.0.1 --port 29483 --json
+# interactive humans can run: rustxng setup --bind 127.0.0.1 --port 29483
 ```
 
 Only start a process if step 1 found no working RustXNG service.

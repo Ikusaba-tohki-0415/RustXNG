@@ -4,7 +4,7 @@
 //! compiles `native/c/kernels.c` and `native/asm/kernels_avx2_fma.S` (x86_64
 //! Linux only) into a static library, and this module wraps every entry point
 //! with slice-length and bounds validation plus a runtime AVX2+FMA check that
-//! falls back to plain Rust.
+//! falls back to plain Rust or a baseline C11 scalar kernel.
 
 mod ffi {
     unsafe extern "C" {

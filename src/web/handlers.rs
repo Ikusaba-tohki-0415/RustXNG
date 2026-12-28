@@ -529,17 +529,18 @@ async fn run_search(
                 &categories,
                 &engines,
             );
+            let secure = is_https_request(&state, &headers, peer.0);
             if preferences.profile.automatic
                 && response.pageno <= 1
                 && method != Method::HEAD
                 && next != preferences.history
-                && accepts_history_origin(&state, &headers)
+                && accepts_history_origin(&state, &headers, secure)
                 && !headers.contains_key("sec-purpose")
                 && !headers.contains_key("purpose")
                 && !headers.contains_key("x-moz")
                 && !headers.contains_key("x-purpose")
             {
-                set_history(&mut page, next, is_https_request(&state, &headers, peer.0));
+                set_history(&mut page, next, secure);
             }
             private_page(page)
         }
@@ -1004,17 +1005,21 @@ pub async fn preferences_get(State(state): State<AppState>, headers: HeaderMap) 
     }))
 }
 
-fn expected_origin_matches(state: &AppState, headers: &HeaderMap, origin_value: &[u8]) -> bool {
+fn expected_origin_matches(
+    state: &AppState,
+    headers: &HeaderMap,
+    origin_value: &[u8],
+    is_https: bool,
+) -> bool {
     let has_configured_base =
         state.base_url.is_some() || state.settings().server.base_url.is_some();
     if !has_configured_base && let Some(host) = headers.get(header::HOST) {
         let Ok(host) = host.to_str() else {
             return false;
         };
-        return ["http", "https"].into_iter().any(|scheme| {
-            url::Url::parse(&format!("{scheme}://{host}")).is_ok_and(|url| {
-                origin_value.eq_ignore_ascii_case(url.origin().ascii_serialization().as_bytes())
-            })
+        let scheme = if is_https { "https" } else { "http" };
+        return url::Url::parse(&format!("{scheme}://{host}")).is_ok_and(|url| {
+            origin_value.eq_ignore_ascii_case(url.origin().ascii_serialization().as_bytes())
         });
     }
     url::Url::parse(&state.base_url()).is_ok_and(|url| {
@@ -1023,7 +1028,7 @@ fn expected_origin_matches(state: &AppState, headers: &HeaderMap, origin_value: 
     })
 }
 
-fn accepts_preference_origin(state: &AppState, headers: &HeaderMap) -> bool {
+fn accepts_preference_origin(state: &AppState, headers: &HeaderMap, is_https: bool) -> bool {
     if headers
         .get_all("sec-fetch-site")
         .iter()
@@ -1038,19 +1043,25 @@ fn accepts_preference_origin(state: &AppState, headers: &HeaderMap) -> bool {
     if origins.next().is_some() {
         return false;
     }
-    expected_origin_matches(state, headers, origin.as_bytes())
+    expected_origin_matches(state, headers, origin.as_bytes(), is_https)
 }
 
 /// Requires positive same-origin evidence before mutating `rank_history` on GET.
-fn accepts_history_origin(state: &AppState, headers: &HeaderMap) -> bool {
+fn accepts_history_origin(state: &AppState, headers: &HeaderMap, is_https: bool) -> bool {
     let sites: Vec<_> = headers.get_all("sec-fetch-site").iter().collect();
     let has_same_origin_site = if sites.is_empty() {
         false
+    } else if sites
+        .iter()
+        .all(|site| site.as_bytes().eq_ignore_ascii_case(b"same-origin"))
+    {
+        true
     } else if sites.iter().all(|site| {
         site.as_bytes().eq_ignore_ascii_case(b"same-origin")
             || site.as_bytes().eq_ignore_ascii_case(b"none")
     }) {
-        true
+        // `none` alone is not same-origin evidence; require Origin or Referer below.
+        false
     } else {
         // Reject cross-site, same-site, and unknown fetch metadata.
         return false;
@@ -1059,7 +1070,9 @@ fn accepts_history_origin(state: &AppState, headers: &HeaderMap) -> bool {
     let mut origins = headers.get_all(header::ORIGIN).iter();
     let mut has_matching_origin = false;
     if let Some(origin) = origins.next() {
-        if origins.next().is_some() || !expected_origin_matches(state, headers, origin.as_bytes()) {
+        if origins.next().is_some()
+            || !expected_origin_matches(state, headers, origin.as_bytes(), is_https)
+        {
             return false;
         }
         has_matching_origin = true;
@@ -1072,6 +1085,7 @@ fn accepts_history_origin(state: &AppState, headers: &HeaderMap) -> bool {
                     state,
                     headers,
                     url.origin().ascii_serialization().as_bytes(),
+                    is_https,
                 )
         }),
         None => false,
@@ -1090,28 +1104,29 @@ fn is_https_request(state: &AppState, headers: &HeaderMap, peer: Option<std::net
     if !peer.is_some_and(|ip| state.limiter.is_trusted_proxy(ip)) {
         return false;
     }
-    if let Some(proto) = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
+    // Use the rightmost header line and rightmost hop (appended by the trusted proxy).
+    if let Some(last_proto) = headers
+        .get_all("x-forwarded-proto")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|line| line.split(','))
+        .map(str::trim)
+        .rfind(|hop| !hop.is_empty())
     {
-        if proto
-            .split(',')
-            .next()
-            .is_some_and(|first| first.trim().eq_ignore_ascii_case("https"))
-        {
-            return true;
-        }
+        return last_proto.eq_ignore_ascii_case("https");
     }
     headers
-        .get("forwarded")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|fwd| {
-            fwd.split(',').next().is_some_and(|entry| {
-                entry.split(';').any(|param| {
-                    param.trim().split_once('=').is_some_and(|(k, v)| {
-                        k.trim().eq_ignore_ascii_case("proto")
-                            && v.trim().trim_matches('"').eq_ignore_ascii_case("https")
-                    })
+        .get_all("forwarded")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|line| line.split(','))
+        .map(str::trim)
+        .rfind(|entry| !entry.is_empty())
+        .is_some_and(|entry| {
+            entry.split(';').any(|param| {
+                param.trim().split_once('=').is_some_and(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("proto")
+                        && v.trim().trim_matches('"').eq_ignore_ascii_case("https")
                 })
             })
         })
@@ -1170,7 +1185,8 @@ pub async fn preferences_post(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !accepts_preference_origin(&state, &headers) {
+    let secure = is_https_request(&state, &headers, peer.0);
+    if !accepts_preference_origin(&state, &headers, secure) {
         return StatusCode::FORBIDDEN.into_response();
     }
     let settings = state.settings();
@@ -1186,8 +1202,6 @@ pub async fn preferences_post(
             .map(|(_, value)| value.clone())
             .collect()
     };
-
-    let secure = is_https_request(&state, &headers, peer.0);
     if value("action").as_deref() == Some("reset") {
         let defaults = Preferences::from_settings(settings);
         return preference_redirect(&defaults, true, secure);

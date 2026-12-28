@@ -250,13 +250,13 @@ pub fn render_starter_config(profile: Profile, bind: &str, port: u16) -> String 
     out
 }
 
-/// Validates and atomically persists a generated TOML config without clobbering on error.
-fn validate_and_write_config(
+/// Writes and validates a temporary TOML config; caller persists only after full init succeeds.
+fn stage_and_validate_config(
     path: &Path,
     profile: Profile,
     content: &str,
     force: bool,
-) -> Result<Settings, String> {
+) -> Result<(tempfile::NamedTempFile, Settings), String> {
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         if !ext.eq_ignore_ascii_case("toml") {
             return Err(format!(
@@ -295,7 +295,14 @@ fn validate_and_write_config(
     // Validate the merged profile + generated TOML before touching the target path.
     let validated =
         Settings::load_profile(Some(tmp.path()), profile).map_err(|err| err.to_string())?;
+    Ok((tmp, validated))
+}
 
+fn persist_staged_config(
+    tmp: tempfile::NamedTempFile,
+    path: &Path,
+    force: bool,
+) -> Result<(), String> {
     if force {
         tmp.persist(path).map_err(|err| {
             format!(
@@ -320,7 +327,7 @@ fn validate_and_write_config(
             }
         })?;
     }
-    Ok(validated)
+    Ok(())
 }
 
 fn shell_quote(value: &str) -> String {
@@ -385,14 +392,15 @@ pub fn run(
         return Err("invalid --port 0: choose a port between 1 and 65535".into());
     }
 
-    let mut config_written = false;
-    let mut settings = if let Some(path) = options.config.as_deref() {
+    let (staged_config, mut settings) = if let Some(path) = options.config.as_deref() {
         let content = render_starter_config(profile, &bind, port);
-        let validated = validate_and_write_config(path, profile, &content, options.force)?;
-        config_written = true;
-        validated
+        let (tmp, validated) = stage_and_validate_config(path, profile, &content, options.force)?;
+        (Some((tmp, path)), validated)
     } else {
-        Settings::load_profile(effective_config, profile).map_err(|err| err.to_string())?
+        (
+            None,
+            Settings::load_profile(effective_config, profile).map_err(|err| err.to_string())?,
+        )
     };
 
     // Apply CLI listener choices explicitly so report and commands agree even under env overrides.
@@ -403,6 +411,11 @@ pub fn run(
     let enabled_formats = settings.search.formats.clone();
 
     let searcher = Searcher::new(settings).map_err(|err| err.to_string())?;
+    let mut config_written = false;
+    if let Some((tmp, path)) = staged_config {
+        persist_staged_config(tmp, path, options.force)?;
+        config_written = true;
+    }
     let index_open = searcher.local_index.is_some() || searcher.wiki_index.is_some();
     let readiness = Readiness::evaluate(
         &searcher.settings,
