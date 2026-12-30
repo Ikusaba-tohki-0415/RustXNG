@@ -1250,6 +1250,7 @@ async fn a_redirected_visitor_gets_a_link_token_from_the_home_page() {
 
     let (status, _, headers) = get_uri(&app, "/").await;
     assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
     let cookie = headers
         .get(header::SET_COOKIE)
         .expect("the home page hands out the link token")
@@ -1266,6 +1267,7 @@ async fn the_home_page_sets_no_link_token_without_the_challenge() {
     settings.server.limiter = LimiterSettings::Enabled(true);
     let (_, _, headers) = get_uri(&app(settings), "/").await;
     assert!(!headers.contains_key(header::SET_COOKIE));
+    assert!(!headers.contains_key(header::CACHE_CONTROL));
 }
 
 #[tokio::test]
