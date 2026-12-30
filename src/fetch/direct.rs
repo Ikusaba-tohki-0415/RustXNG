@@ -44,7 +44,7 @@ pub(crate) fn body_limit_label(bytes: usize) -> String {
 /// the Content-Type wins, a `<meta charset>` hint in the first KiB comes
 /// next, and UTF-8 is the fallback. Without this a Shift_JIS or EUC-JP
 /// page — still common on older sites — is read as mojibake.
-pub(crate) fn decode_text(body: &[u8], content_type: &str) -> String {
+pub fn decode_text(body: &[u8], content_type: &str) -> String {
     let label = content_type
         .split(';')
         .skip(1)
@@ -64,14 +64,16 @@ pub(crate) fn decode_text(body: &[u8], content_type: &str) -> String {
 /// markup; used only when the header carried no charset.
 fn sniff_meta_charset(body: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     let head = String::from_utf8_lossy(&body[..body.len().min(1024)]).to_ascii_lowercase();
-    let from = head.find("charset")?;
-    let after = head[from + "charset".len()..].trim_start();
-    let after = after.strip_prefix('=')?.trim_start_matches(['"', '\'']);
-    let label: String = after
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
-        .collect();
-    encoding_rs::Encoding::for_label(label.as_bytes())
+    head.split("<meta").skip(1).find_map(|rest| {
+        let (_, after) = rest.split('>').next()?.split_once("charset")?;
+        let after = after.trim_start().strip_prefix('=')?;
+        let label: String = after
+            .trim_start_matches(['"', '\''])
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':'))
+            .collect();
+        encoding_rs::Encoding::for_label(label.as_bytes())
+    })
 }
 
 /// Classify a page-read error for the `raw_content_status` field. Returns

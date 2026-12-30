@@ -3438,7 +3438,7 @@ fn fetch(
             Fetch::Skipped
         };
     };
-    let body = String::from_utf8_lossy(&bytes).into_owned();
+    let body = rustxng::fetch::decode_text(&bytes, &content_type);
     let Ok(html) = rustxng::content::parse_html(&body) else {
         counters.failed.fetch_add(1, Ordering::Relaxed);
         crawl.note_discovery_incomplete();
