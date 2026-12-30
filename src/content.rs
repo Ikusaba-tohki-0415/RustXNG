@@ -1824,15 +1824,56 @@ const BOILERPLATE_NAMES: &[&str] = &[
 /// An advertising, consent or subscription block that no structural signal
 /// marks: pages name these in `class` and `id` instead of using `role`.
 fn is_boilerplate(element: &ElementRef<'_>) -> bool {
-    ["class", "id"].iter().any(|attribute| {
-        element.value().attr(attribute).is_some_and(|names| {
-            names.split_whitespace().any(|name| {
-                name.split('-').next().is_some_and(|head| {
-                    BOILERPLATE_NAMES.contains(&head.to_ascii_lowercase().as_str())
-                })
-            })
+    let value = element.value();
+    // These hold the whole page, so a name on them describes the page.
+    if matches!(value.name(), "html" | "body" | "main") {
+        return false;
+    }
+    let named = |names: &str| {
+        names.split_whitespace().any(|name| {
+            name.split('-')
+                .next()
+                .is_some_and(|head| BOILERPLATE_NAMES.contains(&head.to_ascii_lowercase().as_str()))
         })
-    })
+    };
+    value.attr("class").is_some_and(named)
+        || value
+            .attr("id")
+            .is_some_and(|id| named(id) && !is_heading_anchor(element, id))
+}
+
+/// Whether `id` was generated from a heading: documentation tools put
+/// `cookie-objects` on the heading "Cookie Objects" or on its section.
+fn is_heading_anchor(element: &ElementRef<'_>, id: &str) -> bool {
+    let is_heading = |element: &ElementRef<'_>| {
+        matches!(
+            element.value().name(),
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+        )
+    };
+    if is_heading(element) {
+        return true;
+    }
+    let value = element.value();
+    let is_section = value.name() == "section" || value.classes().any(|class| class == "section");
+    // One word such as `newsletter` also names the box itself.
+    is_section
+        && id.contains('-')
+        && element
+            .descendants()
+            .filter_map(ElementRef::wrap)
+            .find(is_heading)
+            .is_some_and(|heading| {
+                heading
+                    .text()
+                    .collect::<String>()
+                    .to_lowercase()
+                    .split(|character: char| !character.is_alphanumeric())
+                    .filter(|word| !word.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("-")
+                    == id.to_lowercase()
+            })
 }
 
 /// Renderers paint a formula twice: KaTeX keeps the MathML plus a visual HTML
