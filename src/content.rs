@@ -3963,6 +3963,45 @@ mod tests {
     }
 
     #[test]
+    fn a_section_named_after_its_heading_is_readable_text() {
+        let html = Html::parse_document(
+            "<html><body class=\"ad-free\"><main class=\"subscribe-page\"><h1>http.cookies</h1>\
+             <section id=\"cookie-objects\"><h2>Cookie Objects<a href=\"#cookie-objects\">¶</a></h2>\
+             <p>Parse a cookie header.</p></section>\
+             <div class=\"section\" id=\"ad-hoc-parsing\"><header><h2>Ad hoc parsing</h2></header>\
+             <p>Use load.</p></div>\
+             <h2 id=\"consent\">Consent</h2><p>Ask first.</p></main></body></html>",
+        );
+        for text in [main_text(&html), main_markdown(&html, None, 10_000)] {
+            for kept in [
+                "http.cookies",
+                "Cookie Objects",
+                "Parse a cookie header.",
+                "Ad hoc parsing",
+                "Use load.",
+                "Consent",
+            ] {
+                assert!(text.contains(kept), "{kept} lost: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_banner_with_a_heading_is_still_not_readable_text() {
+        let html = Html::parse_document(
+            "<html><body><article><p>Body</p>\
+             <div id=\"cookie-consent\"><h2>Cookie consent</h2><p>Accept all</p></div>\
+             <section id=\"newsletter\"><h2>Newsletter</h2><p>Weekly mail</p></section>\
+             <section id=\"subscribe-box\"><h2>Join us</h2><p>Your address</p></section>\
+             </article></body></html>",
+        );
+        let text = main_text(&html);
+        for dropped in ["Accept all", "Weekly mail", "Your address"] {
+            assert!(!text.contains(dropped), "{dropped} kept: {text}");
+        }
+    }
+
+    #[test]
     fn footnote_references_and_their_notes_both_survive() {
         let html = Html::parse_document(
             "<html><body><article><p>A claim<sup><a href=\"#fn1\" id=\"r1\">[1]</a></sup>.</p>\
