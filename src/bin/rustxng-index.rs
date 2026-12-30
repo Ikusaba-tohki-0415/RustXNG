@@ -6449,4 +6449,47 @@ interval = "24h"
             "rel=nofollow link must suppress pruning of previously indexed target"
         );
     }
+
+    #[test]
+    fn legacy_charset_pages_are_indexed_as_readable_text() {
+        const BODY: &str = "<title>東京都の天気予報</title><p>明日の東京は晴れです。</p>";
+        for (content_type, head, encoding) in [
+            ("text/html; charset=Shift_JIS", "", encoding_rs::SHIFT_JIS),
+            (
+                "text/html",
+                "<meta charset=\"euc-jp\">",
+                encoding_rs::EUC_JP,
+            ),
+        ] {
+            let page = encoding.encode(&format!("{head}{BODY}")).0.into_owned();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut request = [0; 4096];
+                    let read = stream.read(&mut request).unwrap_or(0);
+                    let (kind, body) = if request[..read].starts_with(b"GET /robots.txt ") {
+                        ("text/plain", Vec::new())
+                    } else {
+                        (content_type, page.clone())
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                }
+            });
+            let directory = tempfile::tempdir().unwrap();
+            let url = format!("http://example.test:{}/", address.port());
+            let options = crawl_options(&directory, &url);
+            crawl_with_client(&options, mock_client(address, "")).unwrap();
+            let index = LocalIndex::open(&options.index).unwrap();
+            let hits = index.search("天気予報", 10).unwrap();
+            assert_eq!(hits.len(), 1, "{content_type}");
+            assert_eq!(hits[0].title, "東京都の天気予報");
+        }
+    }
 }

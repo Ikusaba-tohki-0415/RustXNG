@@ -2130,6 +2130,12 @@ mod tests {
     }
 
     #[test]
+    fn a_charset_named_in_prose_is_not_a_declaration() {
+        let page = "<title>東京都</title><p>Example: charset=shift_jis</p>";
+        assert_eq!(decode_text(page.as_bytes(), "text/html"), page);
+    }
+
+    #[test]
     fn an_unknown_or_absent_charset_stays_utf8() {
         assert_eq!(decode_text("héllo".as_bytes(), "text/plain"), "héllo");
         assert_eq!(
