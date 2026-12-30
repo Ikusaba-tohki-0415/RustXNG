@@ -117,6 +117,7 @@ pub async fn index(
         && let Ok(value) = axum::http::HeaderValue::from_str(&cookie)
     {
         response.headers_mut().append(header::SET_COOKIE, value);
+        return private_page(response);
     }
     response
 }
